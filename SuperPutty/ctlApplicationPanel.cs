@@ -151,10 +151,40 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
             if (!SuperPuTTY.IsLayoutChanging)
             {
                 bool success = NativeMethods.MoveWindow(m_AppWin, x, y, this.Width, this.Height, this.Visible);
+                ApplyWindowFrameClip();
                 if (Log.IsInfoEnabled)
                 {
                     Log.InfoFormat("MoveWindow [{3,-15}{4,20}] w={0,4}, h={1,4}, visible={2}, success={5}, hnd={6}", this.Width, this.Height, this.Visible, src, this.Name, success, m_AppWin);
                 }
+            }
+        }
+
+        // Clip the embedded window's draw region so the leftover WS_DLGFRAME band
+        // (which we can't restyle from outside the target process) is cropped out.
+        // Region coords are window-local; the system clamps any output to this region.
+        // The scrollbar sits inside the frame (between the frame and the client edge),
+        // so it stays inside the clip and remains interactive. VNC/RDP skip this —
+        // they keep their own client edge and we don't want to chop into it.
+        private void ApplyWindowFrameClip()
+        {
+            if (m_AppWin == IntPtr.Zero) return;
+            if (proto == SuperPutty.Data.ConnectionProtocol.VNC
+                || proto == SuperPutty.Data.ConnectionProtocol.RDP) return;
+
+            int fx = NativeMethods.GetSystemMetrics(NativeMethods.SM_CXFIXEDFRAME);
+            int fy = NativeMethods.GetSystemMetrics(NativeMethods.SM_CYFIXEDFRAME);
+            if (fx <= 0) fx = 3;
+            if (fy <= 0) fy = 3;
+
+            int w = this.Width;
+            int h = this.Height;
+            if (w <= 2 * fx || h <= 2 * fy) return;
+
+            IntPtr hrgn = NativeMethods.CreateRectRgn(fx, fy, w - fx, h - fy);
+            if (hrgn != IntPtr.Zero)
+            {
+                // SetWindowRgn takes ownership; no DeleteObject.
+                NativeMethods.SetWindowRgn(m_AppWin, hrgn, true);
             }
         }
 
@@ -209,37 +239,30 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
                 long lStyleOrig = NativeMethods.GetWindowLong(m_AppWin, NativeMethods.GWL_STYLE);
                 long lStyle = lStyleOrig;
                 lStyle &= ~NativeMethods.WS_BORDER;
-                // PuTTY (and other reparented top-level windows) still carry their original
-                // WS_OVERLAPPEDWINDOW chrome. Caption is hidden after SetParent, but the
-                // resize/dialog frame is still drawn around the client area as a wide gray
-                // border. Strip it. VNC keeps the existing scrollbar opt-in below.
+                // PuTTY (reparented as a child) still carries WS_THICKFRAME from its
+                // original WS_OVERLAPPEDWINDOW chrome — this is the wide gray sizing
+                // border drawn around the client area. Strip just that; touching
+                // WS_DLGFRAME/WS_CAPTION puts PuTTY into a different scrollbar code
+                // path that leaves the scrollbar visually disabled. VNC/RDP keep their
+                // own client edge.
                 if (this.proto != SuperPutty.Data.ConnectionProtocol.VNC
                     && this.proto != SuperPutty.Data.ConnectionProtocol.RDP)
                 {
-                    lStyle &= ~(NativeMethods.WS_THICKFRAME | NativeMethods.WS_DLGFRAME | NativeMethods.WS_CAPTION);
+                    lStyle &= ~NativeMethods.WS_THICKFRAME;
                 }
                 if (this.proto == SuperPutty.Data.ConnectionProtocol.VNC)
                     lStyle |= NativeMethods.WS_HSCROLL | NativeMethods.WS_VSCROLL;
                 NativeMethods.SetWindowLong(m_AppWin, NativeMethods.GWL_STYLE, lStyle);
 
-                // Also strip extended-style edges (sunken/raised 3D border).
-                if (this.proto != SuperPutty.Data.ConnectionProtocol.VNC
-                    && this.proto != SuperPutty.Data.ConnectionProtocol.RDP)
-                {
-                    long lExStyle = NativeMethods.GetWindowLong(m_AppWin, NativeMethods.GWL_EXSTYLE);
-                    lExStyle &= ~(NativeMethods.WS_EX_CLIENTEDGE
-                                  | NativeMethods.WS_EX_DLGMODALFRAME
-                                  | NativeMethods.WS_EX_STATICEDGE
-                                  | NativeMethods.WS_EX_WINDOWEDGE);
-                    NativeMethods.SetWindowLong(m_AppWin, NativeMethods.GWL_EXSTYLE, lExStyle);
-                }
-
-                // Force the window to recompute its non-client area so the stripped frame
-                // actually disappears (style changes alone don't trigger NCCALCSIZE).
+                // Force the window to recompute its non-client area so the stripped
+                // sizing border actually disappears (style change alone won't trigger
+                // NCCALCSIZE).
                 NativeMethods.SetWindowPos(m_AppWin, IntPtr.Zero, 0, 0, 0, 0,
                     (int)(NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE
                           | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE
                           | NativeMethods.SWP_FRAMECHANGED));
+
+                ApplyWindowFrameClip();
 
                 NativeMethods.WinEventDelegate lpfnWinEventProc = new NativeMethods.WinEventDelegate(WinEventProc);
                 this.lpfnWinEventProcs.Add(lpfnWinEventProc);
