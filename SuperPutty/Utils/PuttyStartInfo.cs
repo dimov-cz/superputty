@@ -19,7 +19,7 @@ namespace SuperPutty.Utils
             switch (session.Proto)
             {
                 case ConnectionProtocol.Mintty:
-                    return TryParseEnvVars(SuperPuTTY.Settings.MinttyExe);
+                    return ResolveMinttyExe();
 
                 case ConnectionProtocol.VNC:
                     return TryParseEnvVars(SuperPuTTY.Settings.VNCExe);
@@ -99,6 +99,28 @@ namespace SuperPutty.Utils
             this.Args = this.Args.Contains('%') ? TryParseEnvVars(this.Args) : this.Args;
 
             Log.InfoFormat("Putty Args: '{0}'", argsToLog ?? this.Args);
+        }
+
+        // Returns the configured mintty path if it exists; otherwise probes common
+        // install locations (Git for Windows, MSYS2, Cygwin). Falls back to the raw
+        // configured value so existing "not found" diagnostics still fire if nothing
+        // turns up. Logs a warning when an explicit config is overridden by autodetect
+        // so the user has a breadcrumb if sessions silently pick up a different shell.
+        static string ResolveMinttyExe()
+        {
+            string configured = SuperPuTTY.Settings.MinttyExe;
+            string expanded = string.IsNullOrEmpty(configured) ? null : TryParseEnvVars(configured);
+            if (expanded != null && File.Exists(expanded)) return expanded;
+            if (expanded != null)
+            {
+                Log.WarnFormat("Configured MinttyExe '{0}' does not exist; falling back to autodetect", expanded);
+            }
+            string detected = MinttyLocator.FindInstalled();
+            if (detected == null && expanded == null)
+            {
+                Log.Warn("No MinttyExe configured and none of the known install paths exist (Git for Windows, MSYS2, Cygwin)");
+            }
+            return detected ?? expanded ?? string.Empty;
         }
 
         static string MakeArgs(SessionData session, bool includePassword)

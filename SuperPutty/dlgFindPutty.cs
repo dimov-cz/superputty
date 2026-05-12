@@ -104,20 +104,27 @@ namespace SuperPutty
                 openFileDialog1.InitialDirectory = Application.StartupPath;
             }
 
-            if (String.IsNullOrEmpty(SuperPuTTY.Settings.MinttyExe))
+            // Show the user's configured value so we don't silently overwrite their
+            // preference when they hit Save. If the path no longer resolves, flag the
+            // textbox visually (the runtime falls back to autodetect with a Log.Warn).
+            // Only auto-fill from autodetect when nothing is configured at all.
+            string configuredMintty = SuperPuTTY.Settings.MinttyExe;
+            if (!String.IsNullOrEmpty(configuredMintty))
             {
-                if (File.Exists(@"C:\cygwin\bin\mintty.exe"))
+                this.textBoxMinttyLocation.Text = configuredMintty;
+                string expandedConfigured = Environment.ExpandEnvironmentVariables(configuredMintty);
+                if (!File.Exists(expandedConfigured))
                 {
-                    this.textBoxMinttyLocation.Text = @"C:\cygwin\bin\mintty.exe";
-                }
-                if (File.Exists(@"C:\cygwin64\bin\mintty.exe"))
-                {
-                    this.textBoxMinttyLocation.Text = @"C:\cygwin64\bin\mintty.exe";
+                    this.textBoxMinttyLocation.BackColor = Color.FromArgb(255, 224, 224);
                 }
             }
             else
             {
-                this.textBoxMinttyLocation.Text = SuperPuTTY.Settings.MinttyExe;
+                string detected = SuperPutty.Utils.MinttyLocator.FindInstalled();
+                if (detected != null)
+                {
+                    this.textBoxMinttyLocation.Text = detected;
+                }
             }
             
             // super putty settings (sessions and layouts)
