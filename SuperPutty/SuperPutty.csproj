@@ -297,6 +297,7 @@
     <Compile Include="Utils\WSLStartInfo.cs" />
     <Compile Include="Utils\WCMDStartInfo.cs" />
     <Compile Include="Utils\PSStartInfo.cs" />
+    <Compile Include="Utils\MinttyLocator.cs" />
     <Compile Include="Utils\NativeMethods.cs" />
     <Compile Include="Utils\PortableSettingsProvider.cs" />
     <Compile Include="Utils\PropertyNotifiableObject.cs" />
