@@ -58,7 +58,18 @@ namespace SuperPutty
             }
         }
 
-        public string AssemblyVersion { get { return Assembly.GetExecutingAssembly().GetName().Version.ToString(); } }
+        public string AssemblyVersion
+        {
+            get
+            {
+                Assembly asm = Assembly.GetExecutingAssembly();
+                AssemblyInformationalVersionAttribute info = (AssemblyInformationalVersionAttribute)Attribute.GetCustomAttribute(
+                    asm, typeof(AssemblyInformationalVersionAttribute));
+                return !string.IsNullOrEmpty(info?.InformationalVersion)
+                    ? info.InformationalVersion
+                    : asm.GetName().Version.ToString();
+            }
+        }
 
         public string AssemblyDescription
         {
