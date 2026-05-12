@@ -62,7 +62,11 @@ namespace SuperPutty.Utils
             WS_EX_NOACTIVATE = 0x08000000,
             WS_CHILD = 0x40000000,
             WS_VISIBLE = 0x10000000,
-            WS_EX_TRANSPARENT = 0x00000020;
+            WS_EX_TRANSPARENT = 0x00000020,
+            WS_EX_DLGMODALFRAME = 0x00000001,
+            WS_EX_WINDOWEDGE = 0x00000100,
+            WS_EX_CLIENTEDGE = 0x00000200,
+            WS_EX_STATICEDGE = 0x00020000;
 
         public const uint
             KEYEVENTF_EXTENDEDKEY = 0x0001,

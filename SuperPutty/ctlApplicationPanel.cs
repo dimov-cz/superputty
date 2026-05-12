@@ -206,16 +206,48 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
                 NativeMethods.ShowWindow(m_AppWin, NativeMethods.WindowShowStyle.Maximize);
 
                 // set window parameters (how it's displayed)
-                long lStyle = NativeMethods.GetWindowLong(m_AppWin, NativeMethods.GWL_STYLE);
+                long lStyleOrig = NativeMethods.GetWindowLong(m_AppWin, NativeMethods.GWL_STYLE);
+                long lStyle = lStyleOrig;
                 lStyle &= ~NativeMethods.WS_BORDER;
+                // PuTTY (and other reparented top-level windows) still carry their original
+                // WS_OVERLAPPEDWINDOW chrome. Caption is hidden after SetParent, but the
+                // resize/dialog frame is still drawn around the client area as a wide gray
+                // border. Strip it. VNC keeps the existing scrollbar opt-in below.
+                if (this.proto != SuperPutty.Data.ConnectionProtocol.VNC
+                    && this.proto != SuperPutty.Data.ConnectionProtocol.RDP)
+                {
+                    lStyle &= ~(NativeMethods.WS_THICKFRAME | NativeMethods.WS_DLGFRAME | NativeMethods.WS_CAPTION);
+                }
                 if (this.proto == SuperPutty.Data.ConnectionProtocol.VNC)
                     lStyle |= NativeMethods.WS_HSCROLL | NativeMethods.WS_VSCROLL;
                 NativeMethods.SetWindowLong(m_AppWin, NativeMethods.GWL_STYLE, lStyle);
+
+                // Also strip extended-style edges (sunken/raised 3D border).
+                if (this.proto != SuperPutty.Data.ConnectionProtocol.VNC
+                    && this.proto != SuperPutty.Data.ConnectionProtocol.RDP)
+                {
+                    long lExStyle = NativeMethods.GetWindowLong(m_AppWin, NativeMethods.GWL_EXSTYLE);
+                    lExStyle &= ~(NativeMethods.WS_EX_CLIENTEDGE
+                                  | NativeMethods.WS_EX_DLGMODALFRAME
+                                  | NativeMethods.WS_EX_STATICEDGE
+                                  | NativeMethods.WS_EX_WINDOWEDGE);
+                    NativeMethods.SetWindowLong(m_AppWin, NativeMethods.GWL_EXSTYLE, lExStyle);
+                }
+
+                // Force the window to recompute its non-client area so the stripped frame
+                // actually disappears (style changes alone don't trigger NCCALCSIZE).
+                NativeMethods.SetWindowPos(m_AppWin, IntPtr.Zero, 0, 0, 0, 0,
+                    (int)(NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE
+                          | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE
+                          | NativeMethods.SWP_FRAMECHANGED));
+
                 NativeMethods.WinEventDelegate lpfnWinEventProc = new NativeMethods.WinEventDelegate(WinEventProc);
                 this.lpfnWinEventProcs.Add(lpfnWinEventProc);
                 uint eventType = (uint)NativeMethods.WinEvents.EVENT_OBJECT_NAMECHANGE;
                 this.m_hWinEventHooks.Add(NativeMethods.SetWinEventHook(eventType, eventType, IntPtr.Zero, lpfnWinEventProc, (uint)m_Process.Id, 0, NativeMethods.WINEVENT_OUTOFCONTEXT));
-                if ((lStyle & NativeMethods.WS_DLGFRAME) == 0)
+                // Decision uses the original style: register the foreground hook only for
+                // windows that never had WS_DLGFRAME (preserves pre-existing behavior).
+                if ((lStyleOrig & NativeMethods.WS_DLGFRAME) == 0)
                 {
                     eventType = (uint)NativeMethods.WinEvents.EVENT_SYSTEM_FOREGROUND;
                     this.m_hWinEventHooks.Add(NativeMethods.SetWinEventHook(eventType, eventType, IntPtr.Zero, lpfnWinEventProc, (uint)m_Process.Id, 0, NativeMethods.WINEVENT_OUTOFCONTEXT));
