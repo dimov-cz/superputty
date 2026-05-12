@@ -869,7 +869,18 @@ namespace SuperPutty
         public static bool IsXorgEnabled { get { return File.Exists(SuperPuTTY.Settings.XorgExe); } }
 
         /// <summary>Returns a string containing the current version of SuperPuTTY</summary>
-        public static string Version { get { return Assembly.GetExecutingAssembly().GetName().Version.ToString(); } }
+        public static string Version
+        {
+            get
+            {
+                var asm = Assembly.GetExecutingAssembly();
+                var info = (AssemblyInformationalVersionAttribute)Attribute.GetCustomAttribute(
+                    asm, typeof(AssemblyInformationalVersionAttribute));
+                return !string.IsNullOrEmpty(info?.InformationalVersion)
+                    ? info.InformationalVersion
+                    : asm.GetName().Version.ToString();
+            }
+        }
 
         internal static Settings Settings { get { return Settings.Default; } }
         public static frmSuperPutty MainForm { get; set; }        
