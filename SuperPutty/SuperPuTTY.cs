@@ -36,6 +36,7 @@ namespace SuperPutty
         static SortedList<string, SessionData> sessionsMap = new SortedList<string, SessionData>();
         static BindingList<SessionData> sessionsList = new BindingList<SessionData>();
         static bool? isFirstRun;
+        static DateTime lastMinttyMissingDialogShown = DateTime.MinValue;
 
         public static void Initialize(string[] args)
         {
@@ -413,6 +414,47 @@ namespace SuperPutty
             if (session != null)
             {
                 string Executable = PuttyStartInfo.GetExecutable(session);
+                bool needsMintty = session.Proto == ConnectionProtocol.WINCMD
+                                   || session.Proto == ConnectionProtocol.PS
+                                   || session.Proto == ConnectionProtocol.Mintty;
+
+                if (needsMintty && (string.IsNullOrEmpty(Executable) || !File.Exists(Executable)))
+                {
+                    // Suppress repeats within a short window so layout restore (which
+                    // re-opens N sessions in a tight burst) doesn't fire N modal dialogs.
+                    TimeSpan sinceLast = DateTime.UtcNow - lastMinttyMissingDialogShown;
+                    if (sinceLast > TimeSpan.FromSeconds(5))
+                    {
+                        string body = "";
+                        if (session.Proto == ConnectionProtocol.WINCMD
+                            || session.Proto == ConnectionProtocol.PS)
+                        {
+                            body += "WinCMD and PowerShell sessions are hosted inside mintty on Windows 11 " +
+                                    "(the OS routes cmd.exe / powershell.exe to Windows Terminal, which can't " +
+                                    "be embedded as a child window).\n\n";
+                        }
+                        body += "mintty was not found. The easiest way to get it is to install " +
+                                "Git for Windows (https://git-scm.com/download/win) - mintty ships with it " +
+                                "at C:\\Program Files\\Git\\usr\\bin\\mintty.exe.\n\n" +
+                                "Alternatively, set the path manually under Tools -> Options.";
+                        Messenger.MessageBox(body,
+                            "mintty required for " + session.Proto + " sessions",
+                            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        lastMinttyMissingDialogShown = DateTime.UtcNow;
+                    }
+                    else
+                    {
+                        // Use string concat (not format) so a session name containing
+                        // '{' / '}' can't trip up either log4net's formatter or
+                        // ReportStatus' string.Format below. Also drop the session id
+                        // from the status bar message so a layout-restore burst doesn't
+                        // overwrite earlier messages — the user already saw the dialog.
+                        Log.Info("Suppressed duplicate mintty-missing dialog for session " + session.SessionId);
+                        ReportStatus("Cannot open session: mintty not available");
+                    }
+                    return null;
+                }
+
                 if (string.IsNullOrEmpty(Executable))
                 {
                     Messenger.MessageBox("Error trying to create session: " + session.ToString() +

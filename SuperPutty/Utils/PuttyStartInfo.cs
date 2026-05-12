@@ -4,6 +4,7 @@ using SuperPutty.Data;
 using log4net;
 using System.Diagnostics;
 using System.IO;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace SuperPutty.Utils
@@ -30,11 +31,13 @@ namespace SuperPutty.Utils
                 case ConnectionProtocol.WSL:
                     return Environment.ExpandEnvironmentVariables("%systemroot%\\system32\\wsl.exe");
 
+                // Win11 routes cmd / powershell to Windows Terminal, which renders in
+                // a separate process — we'd have no HWND to reparent. Host them inside
+                // mintty so SuperPutty can embed mintty's own window like the existing
+                // Mintty protocol does.
                 case ConnectionProtocol.WINCMD:
-                    return Environment.ExpandEnvironmentVariables("%systemroot%\\system32\\cmd.exe");
-                
                 case ConnectionProtocol.PS:
-                    return Environment.ExpandEnvironmentVariables("%systemroot%\\system32\\windowspowershell\\v1.0\\powershell.exe");
+                    return ResolveMinttyExe();
 
                 default:
                     return TryParseEnvVars(SuperPuTTY.Settings.PuttyExe);
@@ -74,13 +77,20 @@ namespace SuperPutty.Utils
             else if (session.Proto == ConnectionProtocol.WINCMD)
             {
                 WCMDStartInfo wcmd = new WCMDStartInfo(session);
-                this.Args = wcmd.Args;
+                // Pass the absolute path so mintty's -e doesn't rely on its POSIX PATH
+                // resolving cmd.exe (it usually does because Git for Windows inherits
+                // Windows PATH, but it's better to be explicit and match the PS branch).
+                this.Args = BuildMinttyArgs(Environment.ExpandEnvironmentVariables(
+                                                "%systemroot%\\system32\\cmd.exe"),
+                                            wcmd.Args);
                 this.WorkingDir = wcmd.StartingDir;
             }
             else if (session.Proto == ConnectionProtocol.PS)
             {
                 PSStartInfo ps = new PSStartInfo(session);
-                this.Args = ps.Args;
+                this.Args = BuildMinttyArgs(Environment.ExpandEnvironmentVariables(
+                                                "%systemroot%\\system32\\windowspowershell\\v1.0\\powershell.exe"),
+                                            ps.Args);
                 this.WorkingDir = ps.StartingDir;
             }
             else if (session.Proto == ConnectionProtocol.WSL)
@@ -95,8 +105,17 @@ namespace SuperPutty.Utils
                 argsToLog = MakeArgs(session, false);
             }
 
-            // attempt to parse env vars
-            this.Args = this.Args.Contains('%') ? TryParseEnvVars(this.Args) : this.Args;
+            // attempt to parse env vars — but skip for mintty-routed WINCMD/PS: their
+            // args are an already-composed command line that includes a fully resolved
+            // shell path and the user's extraArgs. Re-running env expansion here would
+            // surface %FOO% inside extraArgs as an injection vector (set FOO to '& evil'
+            // and you escape past the intended command boundary).
+            bool skipArgsEnvExpansion = session.Proto == ConnectionProtocol.WINCMD
+                                        || session.Proto == ConnectionProtocol.PS;
+            if (!skipArgsEnvExpansion && this.Args.Contains('%'))
+            {
+                this.Args = TryParseEnvVars(this.Args);
+            }
 
             Log.InfoFormat("Putty Args: '{0}'", argsToLog ?? this.Args);
         }
@@ -121,6 +140,66 @@ namespace SuperPutty.Utils
                 Log.Warn("No MinttyExe configured and none of the known install paths exist (Git for Windows, MSYS2, Cygwin)");
             }
             return detected ?? expanded ?? string.Empty;
+        }
+
+        // mintty: everything after -e becomes the spawned program's argv. The program
+        // path is quoted using the Windows CommandLineToArgvW rules (backslashes before
+        // embedded quotes are doubled; quotes are escaped). extraArgs is passed through
+        // unchanged — callers are responsible for valid command-line text.
+        static string BuildMinttyArgs(string program, string extraArgs)
+        {
+            string args = "--nodaemon -e " + QuoteCommandLineArg(program);
+            if (!string.IsNullOrEmpty(extraArgs))
+            {
+                args += " " + extraArgs;
+            }
+            return args;
+        }
+
+        // Implements the canonical Win32 CommandLineToArgvW quoting: wrap in quotes
+        // when the arg contains whitespace or a quote, double-escape backslashes that
+        // immediately precede a quote, and double any trailing backslashes before the
+        // closing quote.
+        internal static string QuoteCommandLineArg(string arg)
+        {
+            if (string.IsNullOrEmpty(arg)) return "\"\"";
+
+            bool needsQuotes = false;
+            for (int i = 0; i < arg.Length; i++)
+            {
+                if (char.IsWhiteSpace(arg[i]) || arg[i] == '"')
+                {
+                    needsQuotes = true;
+                    break;
+                }
+            }
+            if (!needsQuotes) return arg;
+
+            var sb = new StringBuilder(arg.Length + 8);
+            sb.Append('"');
+            int backslashes = 0;
+            foreach (char c in arg)
+            {
+                if (c == '\\')
+                {
+                    backslashes++;
+                }
+                else if (c == '"')
+                {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                    backslashes = 0;
+                }
+                else
+                {
+                    if (backslashes > 0) sb.Append('\\', backslashes);
+                    sb.Append(c);
+                    backslashes = 0;
+                }
+            }
+            if (backslashes > 0) sb.Append('\\', backslashes * 2);
+            sb.Append('"');
+            return sb.ToString();
         }
 
         static string MakeArgs(SessionData session, bool includePassword)
