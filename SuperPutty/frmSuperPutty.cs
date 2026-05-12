@@ -1909,7 +1909,10 @@ namespace SuperPutty
                         ms.Close();
 
                         Version latest_version = new Version(latest.version.Trim().Substring(1)); // skip the 'v' prefix
-                        Version SuperPuTTY_version = new Version(SuperPuTTY.Version);
+                        // Use the numeric AssemblyVersion directly; SuperPuTTY.Version
+                        // may now include an informational suffix like '-FEO.1' that
+                        // System.Version.Parse can't handle.
+                        Version SuperPuTTY_version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
 
                         if (latest_version.CompareTo(SuperPuTTY_version) > 0)
                         {
