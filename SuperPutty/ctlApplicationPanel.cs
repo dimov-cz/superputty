@@ -262,8 +262,13 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
             {/* If we don't move the window on tab refocus, the contents will be offset depending on screen DPI */
                 this.MoveWindow("RestoreTabSwitch");
             }
-            if (this.ExternalProcessCaptured && NativeMethods.GetForegroundWindow() != this.m_AppWin)
+            if (this.ExternalProcessCaptured)
             {
+                // Don't gate on GetForegroundWindow != m_AppWin: after permanent
+                // AttachThreadInput to PuTTY's thread our thread sees PuTTY's
+                // child HWND as "foreground" even when our main form is what
+                // Windows actually displays. The comparison is effectively
+                // useless and only skips the focus logic for embedded panes.
                 settingForeground = true;
                 result = NativeMethods.SetForegroundWindow(this.m_AppWin);
                 if (!result)
@@ -278,8 +283,10 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
                 }
                 if (result)
                     NativeMethods.InvalidateRect(this.m_AppWin, IntPtr.Zero, false);
-                Log.InfoFormat("[{0}] ReFocusPuTTY - puttyTab={1}, caller={2}, result={3}", this.m_AppWin, this.Parent.Text, caller, result);
 
+                // DockContent.Activate must run BEFORE SetFocus — Activate moves
+                // focus to the dock pane's own focus chain, which would yank
+                // focus right back off PuTTY if we set it first.
                 ctlPuttyPanel parent = this.Parent as ctlPuttyPanel;
                 if (parent != null && parent.DockPanel != null
                     && parent.DockState == DockState.Document
@@ -288,6 +295,15 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
                     try { parent.Activate(); }
                     catch (Exception ex) { Log.Warn("DockContent.Activate failed", ex); }
                 }
+
+                // SetForegroundWindow only sets the foreground top-level. Keyboard
+                // focus has to be steered separately. With AttachThreadInput
+                // bridging our UI thread to PuTTY's, SetFocus on PuTTY's HWND
+                // works cross-process. Do this regardless of SFW return — when
+                // our app is already foreground, SFW reports false (no-op) but
+                // we still need to put keyboard focus on the embedded terminal.
+                NativeMethods.SetFocus(this.m_AppWin);
+                Log.InfoFormat("[{0}] ReFocusPuTTY - puttyTab={1}, caller={2}, result={3}", this.m_AppWin, this.Parent.Text, caller, result);
             }
 
             return result;
@@ -297,6 +313,15 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
         // that filter discards our hidden top-level window and the property
         // returns IntPtr.Zero forever. Enumerate top-level windows ourselves
         // and pick the first one owned by our PID with no owner window.
+        // Skip helper / non-terminal classes:
+        //   - "#32770": predefined Win32 dialog class. PuTTY shows a host-key
+        //     dialog before the terminal exists for manually-added sessions;
+        //     attaching to the dialog breaks it.
+        //   - "PuTTYTimerWindow": hidden helper that PuTTY uses for WM_TIMER
+        //     routing. Title is "PuTTY: hidden timing window" — visually
+        //     obviously not what we want embedded.
+        // Enumeration order isn't guaranteed, so an explicit blacklist of
+        // helper classes is more robust than first-match.
         private static IntPtr FindTopLevelWindowOfProcess(uint pid)
         {
             IntPtr found = IntPtr.Zero;
@@ -306,6 +331,10 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
                 NativeMethods.GetWindowThreadProcessId(hwnd, out wpid);
                 if (wpid != pid) return true;
                 if (NativeMethods.GetWindow(hwnd, NativeMethods.GetWindowCmd.GW_OWNER) != IntPtr.Zero) return true;
+                StringBuilder clsBuf = new StringBuilder(256);
+                NativeMethods.GetClassName(hwnd, clsBuf, clsBuf.Capacity);
+                string cls = clsBuf.ToString();
+                if (cls == "#32770" || cls == "PuTTYTimerWindow") return true;
                 found = hwnd;
                 return false;
             };
@@ -357,36 +386,25 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
             return Process.GetProcessById(pi.dwProcessId);
         }
 
-        /// <summary>
-        /// Wait for child process tree to reach final window state.
-        /// Process can spawn children and end itself, so try to track it if needed
-        ///  and return new process if needed
-        /// </summary>
-        /// <param name="prc">The first child process to start tracing on</param>
-        private Process WaitForTargetProcess(Process prc)
+        // Placeholder HWND assigned while the real PuTTY window is being
+        // located on the background worker. Keeps ExternalProcessCaptured
+        // truthy so DockPanelSuite's LoadFromXml layout indexing — which
+        // assumes the pane has a captured child window by the time
+        // OnVisibleChanged returns — doesn't choke. The real HWND replaces
+        // it in bgWinTracker_Done before any user-visible state is observed.
+        private void CreateVirtWindow()
         {
-            // Wait for application to start and become idle
-            if (proto != SuperPutty.Data.ConnectionProtocol.WINCMD &&
-                proto != SuperPutty.Data.ConnectionProtocol.PS &&
-                proto != SuperPutty.Data.ConnectionProtocol.WSL) /* Console applications don't respond to some GUI specific calls */
-                prc.WaitForInputIdle();
-
-            return prc;
+            IntPtr hWnd = NativeMethods.CreateWindowEx(NativeMethods.WS_EX_TRANSPARENT, new StringBuilder("STATIC"), new StringBuilder(""), 0, 1, 1,
+                        1, 1, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            m_AppWin = hWnd;
+            if (hWnd == IntPtr.Zero)
+                Log.Info("Failed to create placeholder window");
         }
 
         private void AttachToWindow()
         {
             if (this.m_AppWin != IntPtr.Zero)
             {
-                // DWM cloak covers the gap between ShowWindow(Maximize) and the
-                // frame-strip / SetWindowPos / clip sequence below. STARTF_USESHOWWINDOW
-                // is the primary no-flash mechanism (PuTTY stays SW_HIDE until we
-                // ask for Maximize); cloak is the belt for the suspenders, hiding
-                // the intermediate non-client repaint from DWM composition. Win8+;
-                // on older Windows the call returns a failure HRESULT and is a no-op.
-                int cloakOn = 1;
-                NativeMethods.DwmSetWindowAttribute(m_AppWin, NativeMethods.DWMWA_CLOAK, ref cloakOn, sizeof(int));
-
                 // Set the application as a child of the parent form
                 NativeMethods.SetParent(m_AppWin, this.Handle);
 
@@ -421,11 +439,6 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
                           | NativeMethods.SWP_FRAMECHANGED));
 
                 ApplyWindowFrameClip();
-
-                // Window is now correctly placed inside the dock panel with its
-                // final styles applied. Safe to let DWM composite it again.
-                int cloakOff = 0;
-                NativeMethods.DwmSetWindowAttribute(m_AppWin, NativeMethods.DWMWA_CLOAK, ref cloakOff, sizeof(int));
 
                 NativeMethods.WinEventDelegate lpfnWinEventProc = new NativeMethods.WinEventDelegate(WinEventProc);
                 this.lpfnWinEventProcs.Add(lpfnWinEventProc);
@@ -492,53 +505,105 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
             }
         }
 
-        private void CreateVirtWindow()
-        {
-            Log.Info("Creating virtual window");
-            IntPtr hWnd = NativeMethods.CreateWindowEx(NativeMethods.WS_EX_TRANSPARENT ,new StringBuilder("STATIC"), new StringBuilder(""), 0, 1, 1,
-                        1, 1, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
-            m_AppWin = hWnd;
-            if (hWnd == IntPtr.Zero)
-                Log.Info("Failed to create virtual window");
-        }
-
         private void bgWinTracker_DoWork(object sender, DoWorkEventArgs e)
         {
-            while (true)
+            // Poll fast — the hosted process's main HWND typically appears
+            // 10-50ms after CreateProcess returns (WinMain CreateWindowEx runs
+            // before the message loop).
+            BackgroundWorker bw = (BackgroundWorker)sender;
+            int timeoutMs = this.GetMaxWindowPoolingTime() * 1000;
+            DateTime start = DateTime.Now;
+            while ((DateTime.Now - start).TotalMilliseconds < timeoutMs)
             {
-                System.Threading.Thread.Sleep(1000);
-                m_Process.Refresh();
+                if (bw.CancellationPending)
+                {
+                    e.Cancel = true;
+                    return;
+                }
                 IntPtr hwnd = FindTopLevelWindowOfProcess((uint)m_Process.Id);
-                if (this.IsWindowAppliesForInherit(hwnd))
+                if (hwnd != IntPtr.Zero && this.IsWindowAppliesForInherit(hwnd))
                 {
                     e.Result = hwnd;
-                    break;
+                    return;
                 }
+                System.Threading.Thread.Sleep(10);
             }
+            e.Result = IntPtr.Zero;
         }
 
         private void bgWinTracker_Done(
             object sender, RunWorkerCompletedEventArgs e)
         {
-            if (e.Error != null || e.Cancelled)
+            if (e.Cancelled)
                 return;
+            if (e.Error != null)
+            {
+                Log.WarnFormat("bgWinTracker error: {0}", e.Error.Message);
+                return;
+            }
+            IntPtr hwnd = (IntPtr)e.Result;
+            if (hwnd == IntPtr.Zero)
+            {
+                Log.WarnFormat("Unable to get handle for process within polling timeout ({0}s).", this.GetMaxWindowPoolingTime());
+                return;
+            }
 
-            m_AppWin = (IntPtr)e.Result;
-            Log.Info("Catched delayed window from caller bgWinTracker_Done");
+            // The HWND found by DoWork is often stale by Done time. PuTTY
+            // creates its main window early in WinMain, then often destroys
+            // and recreates it during init (we've seen it consistently — the
+            // first HWND we observe is gone by the time the UI thread drains
+            // LoadFromXml). If invalid, re-search; if still nothing (PuTTY is
+            // briefly showing only a host-key/config dialog which we filter
+            // out), poll on the UI thread for a short while until the real
+            // terminal HWND appears.
+            if (!NativeMethods.IsWindow(hwnd))
+            {
+                hwnd = IntPtr.Zero;
+                DateTime waitStart = DateTime.Now;
+                while ((DateTime.Now - waitStart).TotalMilliseconds < 3000)
+                {
+                    if (m_Process == null || m_Process.HasExited) break;
+                    hwnd = FindTopLevelWindowOfProcess((uint)m_Process.Id);
+                    if (hwnd != IntPtr.Zero) break;
+                    System.Threading.Thread.Sleep(50);
+                }
+                if (hwnd == IntPtr.Zero)
+                {
+                    Log.WarnFormat("PuTTY HWND gone and re-search found nothing — process state hasExited={0}", m_Process != null ? m_Process.HasExited.ToString() : "null");
+                    return;
+                }
+            }
+
+            // Detect PuTTY "Command Line Error" dialog. Originally checked via
+            // Process.MainWindowTitle, which goes through the same IsWindowVisible
+            // filter that SW_HIDE breaks — read the title off the HWND directly.
+            StringBuilder titleBuf = new StringBuilder(256);
+            NativeMethods.GetWindowText(hwnd, titleBuf, titleBuf.Capacity - 1);
+            string winTitle = titleBuf.ToString();
+            if (SuperPuTTY.PuTTYAppName + " Command Line Error" == winTitle)
+            {
+                Log.WarnFormat("Error while creating putty session: title={0}, handle={1}.  Abort capture window", winTitle, hwnd);
+                Messenger.MessageBox("Could not start putty session: Arguments passed to commandline are invalid.", "PuTTY command line error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            m_AppWin = hwnd;
             b_AppWinFinal = true;
 
             this.AttachToWindow();
             // Move the child so it's located over the parent
             this.MoveWindow("OnVisChanged");
-            
-            if (RefocusOnVisChanged && NativeMethods.GetForegroundWindow() != this.m_AppWin)
+
+            if (RefocusOnVisChanged)
             {
-                // Gate inside the delegate: by BeginInvoke run time DockPanelSuite
-                // has settled which pane is the active document. Without this gate,
-                // every pane's OnVisibleChanged queued an unconditional ReFocusPuTTY
-                // — last one to fire won the SetForegroundWindow race, which was
-                // not necessarily the dock-panel's actual ActiveDocument. Result:
-                // focus randomly landed on a non-active pane at startup.
+                // Don't gate on GetForegroundWindow != m_AppWin here: with
+                // AttachThreadInput bridging us to PuTTY's thread, our UI
+                // thread sees PuTTY's HWND as the foreground window even
+                // though it's reparented as a child. That comparison was
+                // always true in the sync path (m_AppWin was the placeholder
+                // STATIC or just-attached HWND) but always false here.
+                // The ActiveDocument check inside the delegate is the real
+                // gate — let it filter non-active panes.
                 this.BeginInvoke(new MethodInvoker(delegate
                 {
                     ctlPuttyPanel pp = this.Parent as ctlPuttyPanel;
@@ -750,7 +815,7 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
         /// </summary>
         /// <param name="e">Not used</param>
         protected override void OnVisibleChanged(EventArgs e)
-        {           
+        {
             if (!m_Created && !String.IsNullOrEmpty(ApplicationName)) // only allow one instance of the child
             {
                 m_Created = true;
@@ -781,55 +846,27 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
                         m_CloseCallback(true);
                     };
 
-                    m_Process = this.WaitForTargetProcess(m_Process);
-                    // Use our enumerator, not Process.MainWindowHandle — the
-                    // window is born SW_HIDE so .NET's visibility-filtered
-                    // property would always return IntPtr.Zero.
-                    IntPtr initialHwnd = FindTopLevelWindowOfProcess((uint)m_Process.Id);
-                    if (this.IsWindowAppliesForInherit(initialHwnd))
-                    {
-                        m_AppWin = initialHwnd;
-
-                        if (IntPtr.Zero == m_AppWin)
-                        {
-                            int poolInterval = this.GetMaxWindowPoolingTime();
-                            Log.WarnFormat("Unable to get handle for process on first try.{0}", LoopWaitForHandle ? "  Polling " + poolInterval + " s for handle." : "");
-                            if (LoopWaitForHandle)
-                            {
-                                DateTime startTime = DateTime.Now;
-                                while ((DateTime.Now - startTime).TotalSeconds < poolInterval)
-                                {
-                                    System.Threading.Thread.Sleep(50);
-
-                                    IntPtr polled = FindTopLevelWindowOfProcess((uint)m_Process.Id);
-                                    if (!this.IsWindowAppliesForInherit(polled))
-                                        continue;
-                                    m_AppWin = polled;
-                                    if (IntPtr.Zero != m_AppWin)
-                                    {
-                                        Log.Info("Successfully found handle via polling " + (DateTime.Now - startTime).TotalMilliseconds + " ms");
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    else
-                    {
-                        b_AppWinFinal = false;
-                        this.CreateVirtWindow();
-                        bgWinTracker.DoWork += new DoWorkEventHandler(bgWinTracker_DoWork);
-                        bgWinTracker.RunWorkerCompleted += new RunWorkerCompletedEventHandler(bgWinTracker_Done);
-                        bgWinTracker.RunWorkerAsync();
-                    }
+                    // Hand the window-find off to the background worker so the
+                    // UI thread can return immediately and other panes can spawn
+                    // their processes in parallel. AttachToWindow + MoveWindow +
+                    // ReFocus run inside bgWinTracker_Done back on the UI thread
+                    // once the HWND is available. Skips the per-pane
+                    // WaitForInputIdle that was serializing multi-pane startup.
+                    b_AppWinFinal = false;
+                    // Placeholder HWND keeps DockPanelSuite's LoadFromXml happy
+                    // (it indexes panes assuming a captured window exists).
+                    this.CreateVirtWindow();
+                    bgWinTracker.DoWork += new DoWorkEventHandler(bgWinTracker_DoWork);
+                    bgWinTracker.RunWorkerCompleted += new RunWorkerCompletedEventHandler(bgWinTracker_Done);
+                    bgWinTracker.RunWorkerAsync();
                 }
                 catch (InvalidOperationException ex)
                 {
                     /* Possible Causes:
                      * No file name was specified in the Process component's StartInfo.
                      * -or-
-                     * The ProcessStartInfo.UseShellExecute member of the StartInfo property is true while ProcessStartInfo.RedirectStandardInput, 
-                     * ProcessStartInfo.RedirectStandardOutput, or ProcessStartInfo.RedirectStandardError is true. 
+                     * The ProcessStartInfo.UseShellExecute member of the StartInfo property is true while ProcessStartInfo.RedirectStandardInput,
+                     * ProcessStartInfo.RedirectStandardOutput, or ProcessStartInfo.RedirectStandardError is true.
                      */
                     Messenger.MessageBox(ex.Message, "Invalid Operation Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     throw;
@@ -838,7 +875,7 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
                 {
                     /*
                      * Checks are elsewhere to ensure these don't occur, but incase they do we're gonna bail with a nasty exception
-                     * which will hopefully send users kicking and screaming at me to fix this (And hopefully they will include a 
+                     * which will hopefully send users kicking and screaming at me to fix this (And hopefully they will include a
                      * stacktrace!)
                      */
                     if (ex.NativeErrorCode == NativeMethods.ERROR_ACCESS_DENIED)
@@ -850,26 +887,6 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
                         throw;
                     }
                 }
-
-                // Read title directly from HWND — Process.MainWindowTitle goes
-                // through the same visibility-filtered MainWindowHandle path that
-                // SW_HIDE breaks.
-                string winTitle = string.Empty;
-                if (this.m_AppWin != IntPtr.Zero)
-                {
-                    StringBuilder titleBuf = new StringBuilder(256);
-                    NativeMethods.GetWindowText(this.m_AppWin, titleBuf, titleBuf.Capacity - 1);
-                    winTitle = titleBuf.ToString();
-                }
-                if (SuperPuTTY.PuTTYAppName + " Command Line Error" == winTitle)
-                {
-                    // dont' try to capture or manipulate the window
-                    Log.WarnFormat("Error while creating putty session: title={0}, handle={1}.  Abort capture window", winTitle, this.m_AppWin);
-                    Messenger.MessageBox("Could not start putty session: Arguments passed to commandline are invalid.", "PuTTY command line error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    this.m_AppWin = IntPtr.Zero;
-                }
-                
-                this.AttachToWindow();
             }
 
             if (this.Visible && this.m_Created && this.b_AppWinFinal && this.ExternalProcessCaptured)

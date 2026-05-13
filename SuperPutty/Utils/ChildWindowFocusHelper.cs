@@ -1,7 +1,6 @@
 ﻿using System;
 using System.Windows.Forms;
 using log4net;
-using System.Collections.Generic;
 using WeifenLuo.WinFormsUI.Docking;
 
 namespace SuperPutty.Utils
@@ -13,41 +12,10 @@ namespace SuperPutty.Utils
         private int m_shellHookNotify;
         private bool m_externalWindow = false;
 
-        private IDictionary<IntPtr, ctlPuttyPanel> childWindows = new Dictionary<IntPtr, ctlPuttyPanel>();
-
         public ChildWindowFocusHelper(frmSuperPutty form)
         {
             this.MainForm = form;
             this.MainForm.ResizeEnd += HandleResizeEnd;
-
-            foreach (IDockContent doc in this.MainForm.DockPanel.Contents)
-            {
-                ctlPuttyPanel pp = doc as ctlPuttyPanel;
-                if (pp != null)
-                {
-                    this.childWindows.Add(pp.AppPanel.AppWindowHandle, pp);
-                }
-            }
-            this.MainForm.DockPanel.ContentAdded += DockPanel_ContentAdded;
-            this.MainForm.DockPanel.ContentRemoved += DockPanel_ContentRemoved;
-        }
-
-        void DockPanel_ContentAdded(object sender, DockContentEventArgs e)
-        {
-            ctlPuttyPanel pp = e.Content as ctlPuttyPanel;
-            if (pp != null)
-            {
-                this.childWindows.Add(pp.AppPanel.AppWindowHandle, pp);
-            }
-        }
-
-        void DockPanel_ContentRemoved(object sender, DockContentEventArgs e)
-        {
-            ctlPuttyPanel pp = e.Content as ctlPuttyPanel;
-            if (pp != null)
-            {
-                this.childWindows.Remove(pp.AppPanel.AppWindowHandle);
-            }
         }
 
         public void Start()
@@ -59,8 +27,6 @@ namespace SuperPutty.Utils
         public void Dispose()
         {
             this.MainForm.ResizeEnd -= HandleResizeEnd;
-            this.MainForm.DockPanel.ContentAdded -= DockPanel_ContentAdded;
-            this.MainForm.DockPanel.ContentRemoved -= DockPanel_ContentRemoved;
         }
 
         /// <summary>
