@@ -1745,6 +1745,87 @@ namespace SuperPutty.Utils
             EVENT_MAX = 0x7FFFFFFF,
         }
         #endregion
+
+        #region Off-screen process spawn (CreateProcessW with custom STARTUPINFO)
+        // ProcessStartInfo doesn't expose STARTUPINFO.dwX/dwY/dwFlags, so we go
+        // through CreateProcessW directly. Off-screen + SW_HIDE means PuTTY's
+        // window is born invisible and never paints onto a visible monitor
+        // before we reparent it under the dock panel.
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct STARTUPINFOW
+        {
+            public int cb;
+            public string lpReserved;
+            public string lpDesktop;
+            public string lpTitle;
+            public int dwX;
+            public int dwY;
+            public int dwXSize;
+            public int dwYSize;
+            public int dwXCountChars;
+            public int dwYCountChars;
+            public int dwFillAttribute;
+            public int dwFlags;
+            public short wShowWindow;
+            public short cbReserved2;
+            public IntPtr lpReserved2;
+            public IntPtr hStdInput;
+            public IntPtr hStdOutput;
+            public IntPtr hStdError;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct PROCESS_INFORMATION
+        {
+            public IntPtr hProcess;
+            public IntPtr hThread;
+            public int dwProcessId;
+            public int dwThreadId;
+        }
+
+        public const int STARTF_USESHOWWINDOW = 0x00000001;
+        public const int STARTF_USESIZE       = 0x00000002;
+        public const int STARTF_USEPOSITION   = 0x00000004;
+
+        public const short SW_HIDE_S = 0;
+
+        public const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+
+        // Off-screen sentinel — CW_USEDEFAULT in PuTTY's CreateWindowEx accepts
+        // STARTUPINFO.dwX/dwY. -32000 is the Windows convention for "out of any
+        // monitor's reach" (it's the same sentinel used by minimized windows
+        // for their pre-minimize position).
+        public const int OFFSCREEN_X = -32000;
+        public const int OFFSCREEN_Y = -32000;
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool CreateProcessW(
+            string lpApplicationName,
+            StringBuilder lpCommandLine,
+            IntPtr lpProcessAttributes,
+            IntPtr lpThreadAttributes,
+            [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles,
+            uint dwCreationFlags,
+            IntPtr lpEnvironment,
+            string lpCurrentDirectory,
+            ref STARTUPINFOW lpStartupInfo,
+            out PROCESS_INFORMATION lpProcessInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool CloseHandle(IntPtr hObject);
+        #endregion
+
+        #region DWM cloak (Win8+ belt-and-suspenders for the reparent gap)
+        // Hides the window from DWM composition without changing WS_VISIBLE. Used
+        // as a fallback in case STARTF_USESHOWWINDOW+SW_HIDE didn't catch every
+        // codepath that could paint PuTTY before SetParent lands.
+        public const int DWMWA_CLOAK = 13;
+
+        [DllImport("dwmapi.dll", PreserveSig = true)]
+        public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+        #endregion
     }
 
 }
