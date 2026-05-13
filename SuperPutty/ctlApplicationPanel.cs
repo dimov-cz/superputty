@@ -50,6 +50,15 @@ namespace SuperPutty
 
         private Process m_Process;
         private bool m_Created = false;
+        // Pane was set up (placeholder created) but the PuTTY process is
+        // queued to spawn after the layout finishes loading. During
+        // LoadFromXml every pane's OnVisibleChanged fires while the dock
+        // layout is still being built — running CreateProcessW + bgWinTracker
+        // inside the per-pane cascade serializes process spawn with
+        // DockPanelSuite's already-sequential pane setup. Deferring to the
+        // LayoutChanged event lets every pane render first, then spawn all
+        // PuTTY processes in parallel on threadpool.
+        private bool m_SpawnPending = false;
         private IntPtr m_AppWin;
         private bool b_AppWinFinal = true;
         private System.ComponentModel.BackgroundWorker bgWinTracker;
@@ -187,6 +196,16 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
         {
             // move 1x after we're done loading
             this.MoveWindow("LayoutChanged");
+            // Spawn the deferred PuTTY now that the dock layout is fully
+            // built. All panes fire this in quick succession on the UI
+            // thread; their CreateProcessW + bgWinTracker setup runs ~10ms
+            // each, then the actual HWND polling and Win32 reparenting
+            // proceed in parallel on the threadpool.
+            if (m_SpawnPending)
+            {
+                m_SpawnPending = false;
+                SpawnAndTrack();
+            }
         }
 
         public void RefreshAppWindow()
@@ -340,6 +359,42 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
             };
             NativeMethods.EnumDesktopWindows(IntPtr.Zero, cb, IntPtr.Zero);
             return found;
+        }
+
+        // Kicks off the off-screen PuTTY spawn and starts the background HWND
+        // tracker. Called either from OnVisibleChanged (when the pane is
+        // initially visible) or later when a hidden tab is brought to the
+        // foreground for the first time.
+        private void SpawnAndTrack()
+        {
+            try
+            {
+                if (!File.Exists(ApplicationName))
+                {
+                    Messenger.MessageBox(ApplicationName + " not found in configured path, please go to Tools->Settings and set the correct path", "Application Not Found", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                string workDir = (!string.IsNullOrEmpty(this.ApplicationWorkingDirectory)
+                                  && Directory.Exists(this.ApplicationWorkingDirectory))
+                                 ? this.ApplicationWorkingDirectory
+                                 : null;
+                m_Process = StartHiddenOffscreen(ApplicationName, ApplicationParameters, workDir);
+                m_Process.EnableRaisingEvents = true;
+                m_Process.Exited += delegate { m_CloseCallback(true); };
+                bgWinTracker.DoWork += new DoWorkEventHandler(bgWinTracker_DoWork);
+                bgWinTracker.RunWorkerCompleted += new RunWorkerCompletedEventHandler(bgWinTracker_Done);
+                bgWinTracker.RunWorkerAsync();
+            }
+            catch (InvalidOperationException ex)
+            {
+                Messenger.MessageBox(ex.Message, "Invalid Operation Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                throw;
+            }
+            catch (Win32Exception ex)
+            {
+                if (ex.NativeErrorCode == NativeMethods.ERROR_ACCESS_DENIED) throw;
+                if (ex.NativeErrorCode == NativeMethods.ERROR_FILE_NOT_FOUND) throw;
+            }
         }
 
         // Launch via CreateProcessW so we can set STARTUPINFO.dwX/dwY/wShowWindow.
@@ -508,8 +563,13 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
         private void bgWinTracker_DoWork(object sender, DoWorkEventArgs e)
         {
             // Poll fast — the hosted process's main HWND typically appears
-            // 10-50ms after CreateProcess returns (WinMain CreateWindowEx runs
-            // before the message loop).
+            // 10-50ms after CreateProcess returns. But the very first HWND
+            // we observe is often transient: PuTTY creates an initial
+            // terminal window, then tears it down to swap in the real one
+            // a few hundred ms later. Returning the transient gets us a
+            // stale handle by AttachToWindow time. Confirm the candidate
+            // is the same after a brief settle (and still alive) so we
+            // don't latch onto a window that's about to be destroyed.
             BackgroundWorker bw = (BackgroundWorker)sender;
             int timeoutMs = this.GetMaxWindowPoolingTime() * 1000;
             DateTime start = DateTime.Now;
@@ -523,6 +583,9 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
                 IntPtr hwnd = FindTopLevelWindowOfProcess((uint)m_Process.Id);
                 if (hwnd != IntPtr.Zero && this.IsWindowAppliesForInherit(hwnd))
                 {
+                    System.Threading.Thread.Sleep(100);
+                    if (!NativeMethods.IsWindow(hwnd)) continue;
+                    if (FindTopLevelWindowOfProcess((uint)m_Process.Id) != hwnd) continue;
                     e.Result = hwnd;
                     return;
                 }
@@ -816,76 +879,24 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
         /// <param name="e">Not used</param>
         protected override void OnVisibleChanged(EventArgs e)
         {
-            if (!m_Created && !String.IsNullOrEmpty(ApplicationName)) // only allow one instance of the child
+            if (!m_Created && !String.IsNullOrEmpty(ApplicationName))
             {
                 m_Created = true;
                 m_AppWin = IntPtr.Zero;
-                try
+                b_AppWinFinal = false;
+                // Placeholder HWND keeps DockPanelSuite's LoadFromXml happy
+                // (it indexes panes assuming a captured window exists by the
+                // time OnVisibleChanged returns).
+                this.CreateVirtWindow();
+                if (SuperPuTTY.IsLayoutChanging)
                 {
-                    if (!File.Exists(ApplicationName))
-                    {
-                        Messenger.MessageBox(ApplicationName + " not found in configured path, please go to Tools->Settings and set the correct path", "Application Not Found", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                        return;
-                    }
-                    // Spawn off-screen and hidden so PuTTY can't flash on the
-                    // desktop in the gap between its WinMain CreateWindowEx and
-                    // our SetParent. STARTUPINFO.dwX/dwY land via CW_USEDEFAULT
-                    // before the first paint; STARTF_USESHOWWINDOW+SW_HIDE means
-                    // PuTTY's own ShowWindow(nCmdShow) call is a no-op. The
-                    // hosting AttachToWindow path explicitly ShowWindow(Maximize)
-                    // after SetParent, so the window only becomes visible inside
-                    // the dock panel.
-                    string workDir = (!string.IsNullOrEmpty(this.ApplicationWorkingDirectory)
-                                      && Directory.Exists(this.ApplicationWorkingDirectory))
-                                     ? this.ApplicationWorkingDirectory
-                                     : null;
-                    m_Process = StartHiddenOffscreen(ApplicationName, ApplicationParameters, workDir);
-
-                    m_Process.EnableRaisingEvents = true;
-                    m_Process.Exited += delegate {
-                        m_CloseCallback(true);
-                    };
-
-                    // Hand the window-find off to the background worker so the
-                    // UI thread can return immediately and other panes can spawn
-                    // their processes in parallel. AttachToWindow + MoveWindow +
-                    // ReFocus run inside bgWinTracker_Done back on the UI thread
-                    // once the HWND is available. Skips the per-pane
-                    // WaitForInputIdle that was serializing multi-pane startup.
-                    b_AppWinFinal = false;
-                    // Placeholder HWND keeps DockPanelSuite's LoadFromXml happy
-                    // (it indexes panes assuming a captured window exists).
-                    this.CreateVirtWindow();
-                    bgWinTracker.DoWork += new DoWorkEventHandler(bgWinTracker_DoWork);
-                    bgWinTracker.RunWorkerCompleted += new RunWorkerCompletedEventHandler(bgWinTracker_Done);
-                    bgWinTracker.RunWorkerAsync();
+                    // Render the dock layout first; spawn all PuTTYs in
+                    // parallel once layout settles (SuperPuTTY_LayoutChanged).
+                    m_SpawnPending = true;
                 }
-                catch (InvalidOperationException ex)
+                else
                 {
-                    /* Possible Causes:
-                     * No file name was specified in the Process component's StartInfo.
-                     * -or-
-                     * The ProcessStartInfo.UseShellExecute member of the StartInfo property is true while ProcessStartInfo.RedirectStandardInput,
-                     * ProcessStartInfo.RedirectStandardOutput, or ProcessStartInfo.RedirectStandardError is true.
-                     */
-                    Messenger.MessageBox(ex.Message, "Invalid Operation Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    throw;
-                }
-                catch (Win32Exception ex)
-                {
-                    /*
-                     * Checks are elsewhere to ensure these don't occur, but incase they do we're gonna bail with a nasty exception
-                     * which will hopefully send users kicking and screaming at me to fix this (And hopefully they will include a
-                     * stacktrace!)
-                     */
-                    if (ex.NativeErrorCode == NativeMethods.ERROR_ACCESS_DENIED)
-                    {
-                        throw;
-                    }
-                    else if (ex.NativeErrorCode == NativeMethods.ERROR_FILE_NOT_FOUND)
-                    {
-                        throw;
-                    }
+                    SpawnAndTrack();
                 }
             }
 

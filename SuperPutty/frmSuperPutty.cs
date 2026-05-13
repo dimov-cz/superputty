@@ -921,9 +921,26 @@ namespace SuperPutty
                 }
                 else
                 {
-                    // load new one
+                    // load new one. Suspend layout + freeze repaint on the
+                    // DockPanel so LoadFromXml's per-pane Show() doesn't
+                    // trigger a full layout pass for every restored pane.
+                    // DockPanelSuite's sequential pane setup is the bulk of
+                    // multi-pane startup time (~140ms per pane); batching
+                    // saves the recalc work until the whole layout is loaded.
                     Log.DebugFormat("Loading layout: {0}", eventArgs.New.FilePath);
-                    this.DockPanel.LoadFromXml(eventArgs.New.FilePath, RestoreLayoutFromPersistString);
+                    NativeMethods.SendMessage(this.DockPanel.Handle, (uint)NativeMethods.WM.SETREDRAW, 0, IntPtr.Zero);
+                    this.DockPanel.SuspendLayout();
+                    try
+                    {
+                        this.DockPanel.LoadFromXml(eventArgs.New.FilePath, RestoreLayoutFromPersistString);
+                    }
+                    finally
+                    {
+                        this.DockPanel.ResumeLayout(false);
+                        NativeMethods.SendMessage(this.DockPanel.Handle, (uint)NativeMethods.WM.SETREDRAW, 1, IntPtr.Zero);
+                        this.DockPanel.PerformLayout();
+                        this.DockPanel.Invalidate(true);
+                    }
                     toolStripStatusLabelLayout.Text = eventArgs.New.Name;
                     SuperPuTTY.ReportStatus("Loaded layout: {0}", eventArgs.New.FilePath);
                 }
