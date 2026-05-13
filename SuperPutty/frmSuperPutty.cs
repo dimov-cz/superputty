@@ -107,6 +107,18 @@ namespace SuperPutty
                     break;
             }
 
+            // Make the inactive-but-selected document tab clearly distinguishable
+            // from unselected tabs. The stock VS2015 dark/blue themes paint it
+            // ~3 RGB points off the unselected background (45,45,48 vs 63,63,70),
+            // so when the form loses focus you can't tell which document is
+            // active. Replace with a darker shade of the active blue.
+            var vsTheme = DockPanel.Theme as WeifenLuo.WinFormsUI.ThemeVS2015.VS2015ThemeBase;
+            if (vsTheme != null && vsTheme.ColorPalette != null && vsTheme.ColorPalette.TabSelectedInactive != null)
+            {
+                vsTheme.ColorPalette.TabSelectedInactive.Background = System.Drawing.Color.FromArgb(60, 60, 140);
+                vsTheme.ColorPalette.TabSelectedInactive.Text = System.Drawing.Color.White;
+            }
+
             if (SuperPuTTY.Settings.InterfaceTheme < (int)InterfaceTheme.LightTheme)
             {
                 new DarkModeCS(this)
