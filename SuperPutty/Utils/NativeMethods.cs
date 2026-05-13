@@ -62,7 +62,11 @@ namespace SuperPutty.Utils
             WS_EX_NOACTIVATE = 0x08000000,
             WS_CHILD = 0x40000000,
             WS_VISIBLE = 0x10000000,
-            WS_EX_TRANSPARENT = 0x00000020;
+            WS_EX_TRANSPARENT = 0x00000020,
+            WS_EX_DLGMODALFRAME = 0x00000001,
+            WS_EX_WINDOWEDGE = 0x00000100,
+            WS_EX_CLIENTEDGE = 0x00000200,
+            WS_EX_STATICEDGE = 0x00020000;
 
         public const uint
             KEYEVENTF_EXTENDEDKEY = 0x0001,
@@ -1187,6 +1191,21 @@ namespace SuperPutty.Utils
         [DllImport("user32")]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool EnumChildWindows(IntPtr window, EnumWindowProc callback, IntPtr i);
+
+        // Window-region clipping: lets us hide WS_DLGFRAME pixels (which we can't
+        // restyle cross-process) by clipping them out of the window's draw region.
+        // SetWindowRgn takes ownership of the hRgn — do NOT DeleteObject afterwards.
+        [DllImport("gdi32.dll")]
+        public static extern IntPtr CreateRectRgn(int nLeftRect, int nTopRect, int nRightRect, int nBottomRect);
+
+        [DllImport("user32.dll")]
+        public static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
+
+        [DllImport("user32.dll")]
+        public static extern int GetSystemMetrics(int nIndex);
+
+        public const int SM_CXFIXEDFRAME = 7;
+        public const int SM_CYFIXEDFRAME = 8;
 
         [DllImport("user32.dll")]
         public static extern int EnumWindows(CallBackPtr callPtr, int lPar);

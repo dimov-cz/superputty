@@ -151,10 +151,40 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
             if (!SuperPuTTY.IsLayoutChanging)
             {
                 bool success = NativeMethods.MoveWindow(m_AppWin, x, y, this.Width, this.Height, this.Visible);
+                ApplyWindowFrameClip();
                 if (Log.IsInfoEnabled)
                 {
                     Log.InfoFormat("MoveWindow [{3,-15}{4,20}] w={0,4}, h={1,4}, visible={2}, success={5}, hnd={6}", this.Width, this.Height, this.Visible, src, this.Name, success, m_AppWin);
                 }
+            }
+        }
+
+        // Clip the embedded window's draw region so the leftover WS_DLGFRAME band
+        // (which we can't restyle from outside the target process) is cropped out.
+        // Region coords are window-local; the system clamps any output to this region.
+        // The scrollbar sits inside the frame (between the frame and the client edge),
+        // so it stays inside the clip and remains interactive. VNC/RDP skip this —
+        // they keep their own client edge and we don't want to chop into it.
+        private void ApplyWindowFrameClip()
+        {
+            if (m_AppWin == IntPtr.Zero) return;
+            if (proto == SuperPutty.Data.ConnectionProtocol.VNC
+                || proto == SuperPutty.Data.ConnectionProtocol.RDP) return;
+
+            int fx = NativeMethods.GetSystemMetrics(NativeMethods.SM_CXFIXEDFRAME);
+            int fy = NativeMethods.GetSystemMetrics(NativeMethods.SM_CYFIXEDFRAME);
+            if (fx <= 0) fx = 3;
+            if (fy <= 0) fy = 3;
+
+            int w = this.Width;
+            int h = this.Height;
+            if (w <= 2 * fx || h <= 2 * fy) return;
+
+            IntPtr hrgn = NativeMethods.CreateRectRgn(fx, fy, w - fx, h - fy);
+            if (hrgn != IntPtr.Zero)
+            {
+                // SetWindowRgn takes ownership; no DeleteObject.
+                NativeMethods.SetWindowRgn(m_AppWin, hrgn, true);
             }
         }
 
@@ -206,16 +236,41 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
                 NativeMethods.ShowWindow(m_AppWin, NativeMethods.WindowShowStyle.Maximize);
 
                 // set window parameters (how it's displayed)
-                long lStyle = NativeMethods.GetWindowLong(m_AppWin, NativeMethods.GWL_STYLE);
+                long lStyleOrig = NativeMethods.GetWindowLong(m_AppWin, NativeMethods.GWL_STYLE);
+                long lStyle = lStyleOrig;
                 lStyle &= ~NativeMethods.WS_BORDER;
+                // PuTTY (reparented as a child) still carries WS_THICKFRAME from its
+                // original WS_OVERLAPPEDWINDOW chrome — this is the wide gray sizing
+                // border drawn around the client area. Strip just that; touching
+                // WS_DLGFRAME/WS_CAPTION puts PuTTY into a different scrollbar code
+                // path that leaves the scrollbar visually disabled. VNC/RDP keep their
+                // own client edge.
+                if (this.proto != SuperPutty.Data.ConnectionProtocol.VNC
+                    && this.proto != SuperPutty.Data.ConnectionProtocol.RDP)
+                {
+                    lStyle &= ~NativeMethods.WS_THICKFRAME;
+                }
                 if (this.proto == SuperPutty.Data.ConnectionProtocol.VNC)
                     lStyle |= NativeMethods.WS_HSCROLL | NativeMethods.WS_VSCROLL;
                 NativeMethods.SetWindowLong(m_AppWin, NativeMethods.GWL_STYLE, lStyle);
+
+                // Force the window to recompute its non-client area so the stripped
+                // sizing border actually disappears (style change alone won't trigger
+                // NCCALCSIZE).
+                NativeMethods.SetWindowPos(m_AppWin, IntPtr.Zero, 0, 0, 0, 0,
+                    (int)(NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE
+                          | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE
+                          | NativeMethods.SWP_FRAMECHANGED));
+
+                ApplyWindowFrameClip();
+
                 NativeMethods.WinEventDelegate lpfnWinEventProc = new NativeMethods.WinEventDelegate(WinEventProc);
                 this.lpfnWinEventProcs.Add(lpfnWinEventProc);
                 uint eventType = (uint)NativeMethods.WinEvents.EVENT_OBJECT_NAMECHANGE;
                 this.m_hWinEventHooks.Add(NativeMethods.SetWinEventHook(eventType, eventType, IntPtr.Zero, lpfnWinEventProc, (uint)m_Process.Id, 0, NativeMethods.WINEVENT_OUTOFCONTEXT));
-                if ((lStyle & NativeMethods.WS_DLGFRAME) == 0)
+                // Decision uses the original style: register the foreground hook only for
+                // windows that never had WS_DLGFRAME (preserves pre-existing behavior).
+                if ((lStyleOrig & NativeMethods.WS_DLGFRAME) == 0)
                 {
                     eventType = (uint)NativeMethods.WinEvents.EVENT_SYSTEM_FOREGROUND;
                     this.m_hWinEventHooks.Add(NativeMethods.SetWinEventHook(eventType, eventType, IntPtr.Zero, lpfnWinEventProc, (uint)m_Process.Id, 0, NativeMethods.WINEVENT_OUTOFCONTEXT));
