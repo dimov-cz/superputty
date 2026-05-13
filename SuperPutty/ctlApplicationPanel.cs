@@ -293,6 +293,70 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
             return result;
         }
 
+        // Process.MainWindowHandle filters by IsWindowVisible — under SW_HIDE
+        // that filter discards our hidden top-level window and the property
+        // returns IntPtr.Zero forever. Enumerate top-level windows ourselves
+        // and pick the first one owned by our PID with no owner window.
+        private static IntPtr FindTopLevelWindowOfProcess(uint pid)
+        {
+            IntPtr found = IntPtr.Zero;
+            NativeMethods.EnumDelegate cb = (hwnd, lParam) =>
+            {
+                uint wpid;
+                NativeMethods.GetWindowThreadProcessId(hwnd, out wpid);
+                if (wpid != pid) return true;
+                if (NativeMethods.GetWindow(hwnd, NativeMethods.GetWindowCmd.GW_OWNER) != IntPtr.Zero) return true;
+                found = hwnd;
+                return false;
+            };
+            NativeMethods.EnumDesktopWindows(IntPtr.Zero, cb, IntPtr.Zero);
+            return found;
+        }
+
+        // Launch via CreateProcessW so we can set STARTUPINFO.dwX/dwY/wShowWindow.
+        // .NET's ProcessStartInfo doesn't expose those fields, but they're the only
+        // way to stop PuTTY from briefly showing its initial top-level window on
+        // the desktop before we get a chance to SetParent it into the dock panel.
+        private static Process StartHiddenOffscreen(string exePath, string args, string workingDir)
+        {
+            var si = new NativeMethods.STARTUPINFOW();
+            si.cb = Marshal.SizeOf(si);
+            si.dwFlags = NativeMethods.STARTF_USESHOWWINDOW | NativeMethods.STARTF_USEPOSITION;
+            si.wShowWindow = NativeMethods.SW_HIDE_S;
+            si.dwX = NativeMethods.OFFSCREEN_X;
+            si.dwY = NativeMethods.OFFSCREEN_Y;
+
+            // CreateProcessW needs a writable command-line buffer including argv[0].
+            // Quote the exe path so spaces in "C:\Program Files\..." don't split.
+            StringBuilder cmd = new StringBuilder();
+            cmd.Append('"').Append(exePath).Append('"');
+            if (!string.IsNullOrEmpty(args))
+                cmd.Append(' ').Append(args);
+
+            NativeMethods.PROCESS_INFORMATION pi;
+            bool ok = NativeMethods.CreateProcessW(
+                null,
+                cmd,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                false,
+                NativeMethods.CREATE_UNICODE_ENVIRONMENT,
+                IntPtr.Zero,
+                workingDir,
+                ref si,
+                out pi);
+            if (!ok)
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+
+            // We don't need raw kernel handles — Process.GetProcessById opens its
+            // own. Close them to avoid handle leaks (the OS only references-counts
+            // the kernel object).
+            NativeMethods.CloseHandle(pi.hThread);
+            NativeMethods.CloseHandle(pi.hProcess);
+
+            return Process.GetProcessById(pi.dwProcessId);
+        }
+
         /// <summary>
         /// Wait for child process tree to reach final window state.
         /// Process can spawn children and end itself, so try to track it if needed
@@ -314,6 +378,15 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
         {
             if (this.m_AppWin != IntPtr.Zero)
             {
+                // DWM cloak covers the gap between ShowWindow(Maximize) and the
+                // frame-strip / SetWindowPos / clip sequence below. STARTF_USESHOWWINDOW
+                // is the primary no-flash mechanism (PuTTY stays SW_HIDE until we
+                // ask for Maximize); cloak is the belt for the suspenders, hiding
+                // the intermediate non-client repaint from DWM composition. Win8+;
+                // on older Windows the call returns a failure HRESULT and is a no-op.
+                int cloakOn = 1;
+                NativeMethods.DwmSetWindowAttribute(m_AppWin, NativeMethods.DWMWA_CLOAK, ref cloakOn, sizeof(int));
+
                 // Set the application as a child of the parent form
                 NativeMethods.SetParent(m_AppWin, this.Handle);
 
@@ -348,6 +421,11 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
                           | NativeMethods.SWP_FRAMECHANGED));
 
                 ApplyWindowFrameClip();
+
+                // Window is now correctly placed inside the dock panel with its
+                // final styles applied. Safe to let DWM composite it again.
+                int cloakOff = 0;
+                NativeMethods.DwmSetWindowAttribute(m_AppWin, NativeMethods.DWMWA_CLOAK, ref cloakOff, sizeof(int));
 
                 NativeMethods.WinEventDelegate lpfnWinEventProc = new NativeMethods.WinEventDelegate(WinEventProc);
                 this.lpfnWinEventProcs.Add(lpfnWinEventProc);
@@ -430,9 +508,10 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
             {
                 System.Threading.Thread.Sleep(1000);
                 m_Process.Refresh();
-                if (this.IsWindowAppliesForInherit(m_Process.MainWindowHandle))
+                IntPtr hwnd = FindTopLevelWindowOfProcess((uint)m_Process.Id);
+                if (this.IsWindowAppliesForInherit(hwnd))
                 {
-                    e.Result = m_Process.MainWindowHandle;
+                    e.Result = hwnd;
                     break;
                 }
             }
@@ -683,33 +762,33 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
                         Messenger.MessageBox(ApplicationName + " not found in configured path, please go to Tools->Settings and set the correct path", "Application Not Found", MessageBoxButtons.OK, MessageBoxIcon.Error);
                         return;
                     }
-                    m_Process = new Process
-                    {
-                        EnableRaisingEvents = true,
-                        StartInfo =
-                        {
-                            FileName = ApplicationName,
-                            Arguments = ApplicationParameters,
-                            WindowStyle = ProcessWindowStyle.Maximized
-                        }
-                    };
+                    // Spawn off-screen and hidden so PuTTY can't flash on the
+                    // desktop in the gap between its WinMain CreateWindowEx and
+                    // our SetParent. STARTUPINFO.dwX/dwY land via CW_USEDEFAULT
+                    // before the first paint; STARTF_USESHOWWINDOW+SW_HIDE means
+                    // PuTTY's own ShowWindow(nCmdShow) call is a no-op. The
+                    // hosting AttachToWindow path explicitly ShowWindow(Maximize)
+                    // after SetParent, so the window only becomes visible inside
+                    // the dock panel.
+                    string workDir = (!string.IsNullOrEmpty(this.ApplicationWorkingDirectory)
+                                      && Directory.Exists(this.ApplicationWorkingDirectory))
+                                     ? this.ApplicationWorkingDirectory
+                                     : null;
+                    m_Process = StartHiddenOffscreen(ApplicationName, ApplicationParameters, workDir);
 
-                    if (!string.IsNullOrEmpty(this.ApplicationWorkingDirectory) &&
-                        Directory.Exists(this.ApplicationWorkingDirectory))
-                    {
-                        m_Process.StartInfo.WorkingDirectory = this.ApplicationWorkingDirectory;
-                    }
-
+                    m_Process.EnableRaisingEvents = true;
                     m_Process.Exited += delegate {
                         m_CloseCallback(true);
                     };
 
-                    m_Process.Start();
-
                     m_Process = this.WaitForTargetProcess(m_Process);
-                    if (this.IsWindowAppliesForInherit(m_Process.MainWindowHandle))
+                    // Use our enumerator, not Process.MainWindowHandle — the
+                    // window is born SW_HIDE so .NET's visibility-filtered
+                    // property would always return IntPtr.Zero.
+                    IntPtr initialHwnd = FindTopLevelWindowOfProcess((uint)m_Process.Id);
+                    if (this.IsWindowAppliesForInherit(initialHwnd))
                     {
-                        m_AppWin = m_Process.MainWindowHandle;
+                        m_AppWin = initialHwnd;
 
                         if (IntPtr.Zero == m_AppWin)
                         {
@@ -722,11 +801,10 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
                                 {
                                     System.Threading.Thread.Sleep(50);
 
-                                    // Refresh Process object's view of real process
-                                    m_Process.Refresh();
-                                    if (!this.IsWindowAppliesForInherit(m_Process.MainWindowHandle))
+                                    IntPtr polled = FindTopLevelWindowOfProcess((uint)m_Process.Id);
+                                    if (!this.IsWindowAppliesForInherit(polled))
                                         continue;
-                                    m_AppWin = m_Process.MainWindowHandle;
+                                    m_AppWin = polled;
                                     if (IntPtr.Zero != m_AppWin)
                                     {
                                         Log.Info("Successfully found handle via polling " + (DateTime.Now - startTime).TotalMilliseconds + " ms");
@@ -773,10 +851,20 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
                     }
                 }
 
-                if (SuperPuTTY.PuTTYAppName + " Command Line Error" == this.m_Process.MainWindowTitle)
+                // Read title directly from HWND — Process.MainWindowTitle goes
+                // through the same visibility-filtered MainWindowHandle path that
+                // SW_HIDE breaks.
+                string winTitle = string.Empty;
+                if (this.m_AppWin != IntPtr.Zero)
+                {
+                    StringBuilder titleBuf = new StringBuilder(256);
+                    NativeMethods.GetWindowText(this.m_AppWin, titleBuf, titleBuf.Capacity - 1);
+                    winTitle = titleBuf.ToString();
+                }
+                if (SuperPuTTY.PuTTYAppName + " Command Line Error" == winTitle)
                 {
                     // dont' try to capture or manipulate the window
-                    Log.WarnFormat("Error while creating putty session: title={0}, handle={1}.  Abort capture window", this.m_Process.MainWindowTitle, this.m_AppWin);
+                    Log.WarnFormat("Error while creating putty session: title={0}, handle={1}.  Abort capture window", winTitle, this.m_AppWin);
                     Messenger.MessageBox("Could not start putty session: Arguments passed to commandline are invalid.", "PuTTY command line error", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     this.m_AppWin = IntPtr.Zero;
                 }
