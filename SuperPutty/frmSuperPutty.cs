@@ -1557,7 +1557,27 @@ namespace SuperPutty
                 current = NativeMethods.GetParent(current);
                 walked++;
             }
-            if (target == null) return;
+            if (target == null)
+            {
+                // Click is inside our process window hierarchy but not on an
+                // embedded PuTTY pane (menu strip, treeview, status bar,
+                // splitter, etc.). Steer keyboard focus to whatever was
+                // actually clicked so PuTTY's child HWND releases focus via
+                // the attached input queue. Without this, AttachThreadInput
+                // keeps the PuTTY child focused and menu strips need two
+                // clicks to activate — the first only transfers focus.
+                // ForceForeground first because right after startup our
+                // process may not yet hold the foreground claim (panes were
+                // still in their reparent dance), and SetFocus from a non-
+                // foreground process is silently dropped.
+                if (hwndUnder != IntPtr.Zero
+                    && NativeMethods.GetAncestor(hwndUnder, NativeMethods.GA_ROOT) == this.Handle)
+                {
+                    ForceForeground(this.Handle);
+                    NativeMethods.SetFocus(hwndUnder);
+                }
+                return;
+            }
 
             // Run ForceForeground SYNCHRONOUSLY here in the hook callback thread,
             // BEFORE the click gets dispatched to PuTTY. SendInput attributes its
