@@ -166,7 +166,30 @@ namespace SuperPutty.Utils
 
         bool ContainsChild(IntPtr childHandle)
         {
-            return this.childWindows.ContainsKey(childHandle);
+            // Use the live-iterate lookup. The dictionary registry is keyed by
+            // AppWindowHandle captured at content-add time, when PuTTY hasn't
+            // been launched yet — registry has IntPtr.Zero, real HWNDs miss.
+            // That made every real PuTTY HWND look "external" via SHELLHOOK,
+            // flipping m_externalWindow and firing spurious FocusActiveDocument
+            // rounds that competed with the legitimate startup focus call.
+            return FindPaneByHwnd(childHandle) != null;
+        }
+
+        // Lookup an embedded HWND. Iterates live panes instead of using the
+        // ContentAdded-time registry — at registration time AppWindowHandle is
+        // often still IntPtr.Zero (PuTTY hasn't started / been reparented yet),
+        // so the registry never gets the real HWND. Iterating live is cheap
+        // (few panes typically) and immune to that timing race.
+        public ctlPuttyPanel FindPaneByHwnd(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return null;
+            foreach (IDockContent doc in this.MainForm.DockPanel.Contents)
+            {
+                ctlPuttyPanel pp = doc as ctlPuttyPanel;
+                if (pp == null || pp.AppPanel == null) continue;
+                if (pp.AppPanel.AppWindowHandle == hwnd) return pp;
+            }
+            return null;
         }
 
         /// <summary>

@@ -22,6 +22,7 @@
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using WeifenLuo.WinFormsUI.Docking;
 using System.IO;
@@ -56,6 +57,20 @@ namespace SuperPutty
         private List<NativeMethods.WinEventDelegate> lpfnWinEventProcs = new List<NativeMethods.WinEventDelegate>();
         private WindowActivator m_windowActivator = null;
         private SuperPutty.Data.ConnectionProtocol proto;
+        // PuTTY thread this pane's input queue is attached to. ConEmu attaches all
+        // child-GUI threads permanently to its UI thread and never detaches — proven
+        // architecture for cross-process embedded windows. Detach would happen on
+        // pane disposal only.
+        private uint m_attachedPuttyTid;
+
+        // Re-entrancy guard for ActivateContainingPane. SetForegroundWindow on the
+        // active pane delivers WM_KILLFOCUS to the previously-active PuTTY HWND,
+        // which fires EVENT_OBJECT_FOCUS on the other pane's hook, which would
+        // recursively call ActivateContainingPane → parent.Show → ActiveDocumentChanged
+        // → ReFocusPuTTY → SetForegroundWindow → loop. Block recursion during an
+        // ongoing activation flow.
+        [System.ThreadStatic]
+        private static bool s_activationInProgress;
 
         internal PuttyClosedCallback m_CloseCallback;
 
@@ -115,6 +130,57 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
             });
             this.m_hWinEventHooks.Clear();
             this.lpfnWinEventProcs.Clear();
+            DetachPuttyInputQueue();
+        }
+
+        // Permanently attach our UI thread's input queue to this pane's PuTTY
+        // thread. ConEmu does the same — all child-GUI threads stay attached for
+        // their lifetime. Cleared in Disposed.
+        private void AttachPuttyInputQueue()
+        {
+            if (m_AppWin == IntPtr.Zero || m_attachedPuttyTid != 0) return;
+            uint puttyTid = NativeMethods.GetWindowThreadProcessId(m_AppWin, out _);
+            uint ourTid = NativeMethods.GetCurrentThreadId();
+            if (puttyTid == 0 || puttyTid == ourTid) return;
+            if (NativeMethods.AttachThreadInput(ourTid, puttyTid, true))
+            {
+                m_attachedPuttyTid = puttyTid;
+            }
+            else
+            {
+                Log.WarnFormat("AttachThreadInput({0}, {1}) failed", ourTid, puttyTid);
+            }
+        }
+
+        // Synthesize an Alt down/up via SendInput, attributed to our process.
+        // This satisfies Win32 "calling thread received last input" for the next
+        // SetForegroundWindow call. Used as a fallback when SFW gets rejected.
+        // Brief; the user might see a flicker of the menu bar on the previously-
+        // foreground window but it's the cheapest reliable bypass.
+        private static void SendAltNudge()
+        {
+            var inputs = new NativeMethods.INPUT[2];
+            inputs[0].type = NativeMethods.INPUT_KEYBOARD;
+            inputs[0].u.ki.wVk = NativeMethods.VK_F24;
+            inputs[1].type = NativeMethods.INPUT_KEYBOARD;
+            inputs[1].u.ki.wVk = NativeMethods.VK_F24;
+            inputs[1].u.ki.dwFlags = NativeMethods.KEYEVENTF_KEYUP;
+            try
+            {
+                NativeMethods.SendInput((uint)inputs.Length, inputs,
+                    Marshal.SizeOf(typeof(NativeMethods.INPUT)));
+            }
+            catch (Exception ex) { Log.Warn("SendAltNudge failed", ex); }
+        }
+
+        // Cleanup the input queue attachment on disposal.
+        private void DetachPuttyInputQueue()
+        {
+            if (m_attachedPuttyTid == 0) return;
+            uint ourTid = NativeMethods.GetCurrentThreadId();
+            try { NativeMethods.AttachThreadInput(ourTid, m_attachedPuttyTid, false); }
+            catch (Exception ex) { Log.Warn("AttachThreadInput detach failed", ex); }
+            m_attachedPuttyTid = 0;
         }
 
         void SuperPuTTY_LayoutChanged(object sender, Data.LayoutChangedEventArgs e)
@@ -200,9 +266,28 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
             {
                 settingForeground = true;
                 result = NativeMethods.SetForegroundWindow(this.m_AppWin);
+                if (!result)
+                {
+                    // Foreground-lock rejected us. Synthesize an Alt down/up via
+                    // SendInput attributed to our process — that satisfies the
+                    // "last input received" gate. Then retry. Used at startup
+                    // when our process hasn't established itself as a legitimate
+                    // foreground claimant yet.
+                    SendAltNudge();
+                    result = NativeMethods.SetForegroundWindow(this.m_AppWin);
+                }
                 if (result)
                     NativeMethods.InvalidateRect(this.m_AppWin, IntPtr.Zero, false);
                 Log.InfoFormat("[{0}] ReFocusPuTTY - puttyTab={1}, caller={2}, result={3}", this.m_AppWin, this.Parent.Text, caller, result);
+
+                ctlPuttyPanel parent = this.Parent as ctlPuttyPanel;
+                if (parent != null && parent.DockPanel != null
+                    && parent.DockState == DockState.Document
+                    && parent.DockPanel.ActiveDocument != parent)
+                {
+                    try { parent.Activate(); }
+                    catch (Exception ex) { Log.Warn("DockContent.Activate failed", ex); }
+                }
             }
 
             return result;
@@ -275,6 +360,24 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
                     eventType = (uint)NativeMethods.WinEvents.EVENT_SYSTEM_FOREGROUND;
                     this.m_hWinEventHooks.Add(NativeMethods.SetWinEventHook(eventType, eventType, IntPtr.Zero, lpfnWinEventProc, (uint)m_Process.Id, 0, NativeMethods.WINEVENT_OUTOFCONTEXT));
                 }
+                // EVENT_OBJECT_FOCUS is registered later (see ScheduleFocusHookRegistration).
+                // It would otherwise fire during PuTTY's own internal init burst and any
+                // NOTE: we used to ScheduleFocusHookRegistration() here for
+                // EVENT_OBJECT_FOCUS + EVENT_SYSTEM_CAPTURESTART (so clicks into a
+                // non-active pane's content area would activate that pane). With
+                // the permanent input-queue attach (below) those hooks created a
+                // cross-pane feedback loop: SetForegroundWindow on the active pane
+                // emits WM_KILLFOCUS to the previously-active pane's HWND, fires
+                // EVENT_OBJECT_FOCUS in that process, our hook runs, parent.Show()
+                // flips active doc back — oscillation. Removed entirely. Result:
+                // tab-strip clicks activate normally (via DockPanelSuite →
+                // ActiveDocumentChanged), but clicks inside an inactive pane's
+                // content don't switch tabs. Acceptable trade for stability.
+
+                // Permanently attach our UI thread to this pane's PuTTY thread.
+                // ConEmu uses the same technique for all embedded child GUIs and
+                // never detaches — proven stable cross-process focus mechanism.
+                AttachPuttyInputQueue();
             }
             else
             {
@@ -351,7 +454,18 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
             
             if (RefocusOnVisChanged && NativeMethods.GetForegroundWindow() != this.m_AppWin)
             {
-                this.BeginInvoke(new MethodInvoker(delegate { this.ReFocusPuTTY("OnVisChanged"); }));
+                // Gate inside the delegate: by BeginInvoke run time DockPanelSuite
+                // has settled which pane is the active document. Without this gate,
+                // every pane's OnVisibleChanged queued an unconditional ReFocusPuTTY
+                // — last one to fire won the SetForegroundWindow race, which was
+                // not necessarily the dock-panel's actual ActiveDocument. Result:
+                // focus randomly landed on a non-active pane at startup.
+                this.BeginInvoke(new MethodInvoker(delegate
+                {
+                    ctlPuttyPanel pp = this.Parent as ctlPuttyPanel;
+                    if (pp != null && pp.DockPanel != null && pp.DockPanel.ActiveDocument == pp)
+                        this.ReFocusPuTTY("OnVisChanged");
+                }));
             }
         }
 
@@ -397,7 +511,67 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
                 case (uint)NativeMethods.WinEvents.EVENT_SYSTEM_FOREGROUND:
                     UpdateForeground();
                     break;
+                // EVENT_OBJECT_FOCUS / EVENT_SYSTEM_CAPTURESTART intentionally not
+                // handled — see comment in AttachToWindow about feedback loops.
             }
+        }
+
+        // Defer EVENT_OBJECT_FOCUS registration past PuTTY's init burst. The hosted
+        // process fires a flurry of focus changes while it sets up its UI, and any
+        // user click landing in that window would otherwise produce a cascade of
+        // pane activations and visible flicker. Once the grace period elapses the
+        // process is settled and incoming focus events are real user-driven ones.
+        private const int FocusHookDelayMs = 300;
+
+        private void ScheduleFocusHookRegistration()
+        {
+            if (m_Process == null) return;
+            var timer = new System.Windows.Forms.Timer { Interval = FocusHookDelayMs };
+            timer.Tick += (s, e) =>
+            {
+                timer.Stop();
+                timer.Dispose();
+                if (this.IsDisposed) return;
+                if (m_Process == null || m_Process.HasExited) return;
+                if (m_AppWin == IntPtr.Zero) return;
+                var lpfn = new NativeMethods.WinEventDelegate(WinEventProc);
+                this.lpfnWinEventProcs.Add(lpfn);
+                uint et = (uint)NativeMethods.WinEvents.EVENT_OBJECT_FOCUS;
+                this.m_hWinEventHooks.Add(NativeMethods.SetWinEventHook(
+                    et, et, IntPtr.Zero, lpfn, (uint)m_Process.Id, 0,
+                    NativeMethods.WINEVENT_OUTOFCONTEXT));
+            };
+            timer.Start();
+        }
+
+        // Promote the containing pane to ActiveDocument when the embedded HWND
+        // gains focus. Click on a tab is already handled by DockPanelSuite, but
+        // a click into a non-active pane's content area sends focus straight to
+        // the reparented HWND, bypassing dock-panel focus tracking — without
+        // this, the pane stays visually unselected even though typing goes to it.
+        private void ActivateContainingPane()
+        {
+            // Re-entrancy guard: SetForegroundWindow during an activation flow
+            // delivers WM_KILLFOCUS / WM_SETFOCUS on other PuTTYs, firing their
+            // EVENT_OBJECT_FOCUS / EVENT_SYSTEM_CAPTURESTART hooks. Without this
+            // guard those events recursively call ActivateContainingPane → Show →
+            // ActiveDocumentChanged → ReFocusPuTTY → SetForegroundWindow → loop.
+            if (s_activationInProgress) return;
+
+            ctlPuttyPanel parent = this.Parent as ctlPuttyPanel;
+            if (parent == null || parent.DockPanel == null) return;
+            if (parent.DockState != DockState.Document) return;
+            if (parent.DockPanel.ActiveDocument == parent) return;
+
+            MethodInvoker doShow = () =>
+            {
+                s_activationInProgress = true;
+                try { parent.Show(); }
+                finally { s_activationInProgress = false; }
+            };
+            // WinEvent OUTOFCONTEXT callbacks arrive on a worker thread; Show needs UI.
+            if (parent.InvokeRequired) parent.BeginInvoke(doShow);
+            else doShow();
         }
 
         void UpdateForeground()
@@ -617,7 +791,19 @@ DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
                 
                 if (RefocusOnVisChanged && NativeMethods.GetForegroundWindow() != this.m_AppWin)
                 {
-                    this.BeginInvoke(new MethodInvoker(delegate { this.ReFocusPuTTY("OnVisChanged"); }));
+                    // Gate inside the delegate: by BeginInvoke run time DockPanelSuite
+                    // has settled which pane is the active document. Without this gate
+                    // every pane's OnVisibleChanged queues an unconditional ReFocusPuTTY,
+                    // they race, and the LAST one to fire (not necessarily the actual
+                    // active doc) wins the SetForegroundWindow call — yanking focus
+                    // away from the correct pane. This is the startup "focus briefly
+                    // there then lost" root cause per agent trace.
+                    this.BeginInvoke(new MethodInvoker(delegate
+                    {
+                        ctlPuttyPanel pp = this.Parent as ctlPuttyPanel;
+                        if (pp != null && pp.DockPanel != null && pp.DockPanel.ActiveDocument == pp)
+                            this.ReFocusPuTTY("OnVisChanged");
+                    }));
                 }
             }
 
