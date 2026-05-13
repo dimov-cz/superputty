@@ -37,4 +37,4 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyVersion("2.1.1.0")]
 [assembly: AssemblyFileVersion("2.1.1.0")]
 #endif
-[assembly: AssemblyInformationalVersion("2.1.1.0-FEO.1")]
+[assembly: AssemblyInformationalVersion("2.1.1.0-FEO.2")]
