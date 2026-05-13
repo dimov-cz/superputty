@@ -303,25 +303,16 @@ namespace SuperPutty
         {
             if (!this.AppPanel.ExternalProcessCaptured) { return; }
 
-            bool success = false;
-            for (int i = 0; i < RefocusAttempts; i++)
-            {
-                Thread.Sleep(RefocusIntervalMs);
-                if (this.AppPanel.ReFocusPuTTY(caller))
-                {
-                    if (i > 0)
-                    {
-                        Log.DebugFormat("SetFocusToChildApplication success after {0} attempts", i + 1);
-                    }
-                    success = true;
-                    break;
-                }
-            }
-
-            if (!success)
-            {
+            // Single attempt, no retry. The previous retry loop (up to 5x with
+            // Thread.Sleep between attempts) fired multiple SetForegroundWindow
+            // calls, each producing a WM_SETFOCUS / WM_KILLFOCUS round-trip on
+            // the embedded PuTTY's caret — the user-visible "caret flickers 2-3x
+            // on activation" symptom. With permanent AttachThreadInput in place,
+            // SetForegroundWindow on the embedded HWND succeeds first try when
+            // it's going to succeed at all; retrying when foreground-lock blocked
+            // us wouldn't have helped anyway.
+            if (!this.AppPanel.ReFocusPuTTY(caller))
                 Log.WarnFormat("Unable to SetFocusToChildApplication, {0}", this.Text);
-            }
         }
 
         protected override string GetPersistString()

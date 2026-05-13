@@ -63,7 +63,7 @@ namespace SuperPutty
         private frmDocumentSelector sendCommandsDocumentSelector;
 
         private NativeMethods.LowLevelKMProc llkp;
-        //private NativeMethods.LowLevelKMProc llmp;
+        private NativeMethods.LowLevelKMProc llmp;
         private static IntPtr kbHookID = IntPtr.Zero;
         private static IntPtr mHookID = IntPtr.Zero;
         private bool forceClose;
@@ -173,8 +173,8 @@ namespace SuperPutty
             // Low-Level Mouse and Keyboard hooks
             llkp = KBHookCallback;
             kbHookID = SetKBHook(llkp);
-            //llmp = MHookCallback;
-            //mHookID = SetMHook(llmp);
+            llmp = MHookCallback;
+            mHookID = SetMHook(llmp);
 
             this.focusHelper = new ChildWindowFocusHelper(this);
             this.focusHelper.Start();
@@ -317,7 +317,7 @@ namespace SuperPutty
         {
             // free hooks
             NativeMethods.UnhookWindowsHookEx(kbHookID);
-            //NativeMethods.UnhookWindowsHookEx(mHookID);
+            if (mHookID != IntPtr.Zero) NativeMethods.UnhookWindowsHookEx(mHookID);
 
             // save window size and location if not maximized or minimized
             if (SuperPuTTY.Settings.RestoreWindowLocation)// && this.WindowState != FormWindowState.Minimized)
@@ -1510,14 +1510,118 @@ namespace SuperPutty
             }
         }
 
+        // Global mouse-down hook: PuTTY is in another process, so a click into its
+        // reparented content area sends WM_LBUTTONDOWN to PuTTY's HWND directly —
+        // we get nothing. WS_CHILD + WM_PARENTNOTIFY would tell us but breaks
+        // keyboard routing. EVENT_SYSTEM_CAPTURESTART tells us but creates feedback
+        // loops with our SetForegroundWindow. WH_MOUSE_LL sees every system mouse
+        // event before delivery; on a mouse-down we check whether the cursor is
+        // over one of our embedded PuTTY HWNDs and, if so, activate that pane and
+        // bring SuperPutty to the foreground. SuperPutty already uses WH_KEYBOARD_LL
+        // for shortcut interception, so this is the same precedent.
         private IntPtr MHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode >= 0 && (wParam == (IntPtr)NativeMethods.WM.LBUTTONUP || wParam == (IntPtr)NativeMethods.WM.RBUTTONUP) && IsForegroundWindow(true))
+            if (nCode >= 0)
             {
-                this.BringToFront();
-                //if (!Menu_IsMouseOver()) dockPanel.Focus();
+                int msg = wParam.ToInt32();
+                if (msg == (int)NativeMethods.WM.LBUTTONDOWN
+                    || msg == (int)NativeMethods.WM.RBUTTONDOWN
+                    || msg == (int)NativeMethods.WM.MBUTTONDOWN)
+                {
+                    try
+                    {
+                        var data = (NativeMethods.MSLLHOOKSTRUCT)Marshal.PtrToStructure(
+                            lParam, typeof(NativeMethods.MSLLHOOKSTRUCT));
+                        HandleEmbeddedClick(data.pt);
+                    }
+                    catch (Exception ex) { Log.Warn("MHookCallback failed", ex); }
+                }
             }
             return NativeMethods.CallNextHookEx(mHookID, nCode, wParam, lParam);
+        }
+
+        private void HandleEmbeddedClick(NativeMethods.POINT screenPt)
+        {
+            IntPtr hwndUnder = NativeMethods.WindowFromPoint(screenPt);
+            if (hwndUnder == IntPtr.Zero) return;
+
+            // Walk up the parent chain so a click on a sub-HWND of PuTTY still
+            // maps to its main HWND in our registry. Cap the walk to avoid loops.
+            ctlPuttyPanel target = null;
+            IntPtr current = hwndUnder;
+            int walked = 0;
+            for (int i = 0; i < 16 && current != IntPtr.Zero && target == null; i++)
+            {
+                target = focusHelper != null ? focusHelper.FindPaneByHwnd(current) : null;
+                if (target != null) break;
+                current = NativeMethods.GetParent(current);
+                walked++;
+            }
+            if (target == null) return;
+
+            // Run ForceForeground SYNCHRONOUSLY here in the hook callback thread,
+            // BEFORE the click gets dispatched to PuTTY. SendInput attributes its
+            // synthetic Alt event to our process, which satisfies the "last input
+            // received" gate for SetForegroundWindow — but only if we run it
+            // before Windows credits the click to PuTTY's process. Running this
+            // after BeginInvoke (which is the next message-pump cycle) was too
+            // late: PuTTY had already been credited and our SetForegroundWindow
+            // was silently rejected.
+            ForceForeground(this.Handle);
+
+            // Marshal the dock-panel state sync to UI thread.
+            if (this.IsHandleCreated && this.InvokeRequired)
+            {
+                this.BeginInvoke(new MethodInvoker(() => ActivateClickedPane(target)));
+            }
+            else
+            {
+                ActivateClickedPane(target);
+            }
+        }
+
+        private void ActivateClickedPane(ctlPuttyPanel pp)
+        {
+            if (pp == null || pp.IsDisposed) return;
+            if (this.WindowState == FormWindowState.Minimized)
+                this.WindowState = lastNonMinimizedWindowState;
+
+            // ForceForeground already called synchronously from the hook callback.
+            // Here we only sync DockPanelSuite state — pp.Activate cascades through
+            // ActiveDocumentChanged -> SetFocusToChildApplication -> ReFocusPuTTY,
+            // which does the final SetForegroundWindow on the embedded HWND.
+            if (pp.DockPanel != null && pp.DockPanel.ActiveDocument != pp)
+                pp.Activate();
+            else if (pp.AppPanel != null)
+                pp.AppPanel.ReFocusPuTTY("MouseHookClick");
+        }
+
+        // Force our window to foreground despite Win32 foreground-lock. The
+        // reliable cross-process technique (used by PowerToys etc.): SendInput
+        // an Alt down/up keystroke attributed to OUR process. That satisfies
+        // the "calling thread received last input" gate for SetForegroundWindow
+        // even when the actual user click went to a different process (here:
+        // PuTTY's reparented child). Older tricks — AttachThreadInput,
+        // SystemParametersInfo lock-timeout — are blocked on modern Windows.
+        // SwitchToThisWindow is the Alt-Tab path, undocumented but works as
+        // last resort.
+        private static void ForceForeground(IntPtr hWnd)
+        {
+            if (NativeMethods.GetForegroundWindow() == hWnd) return;
+
+            var inputs = new NativeMethods.INPUT[2];
+            inputs[0].type = NativeMethods.INPUT_KEYBOARD;
+            inputs[0].u.ki.wVk = NativeMethods.VK_F24;
+            inputs[1].type = NativeMethods.INPUT_KEYBOARD;
+            inputs[1].u.ki.wVk = NativeMethods.VK_F24;
+            inputs[1].u.ki.dwFlags = NativeMethods.KEYEVENTF_KEYUP;
+            NativeMethods.SendInput((uint)inputs.Length, inputs,
+                Marshal.SizeOf(typeof(NativeMethods.INPUT)));
+
+            NativeMethods.SetForegroundWindow(hWnd);
+            if (NativeMethods.GetForegroundWindow() == hWnd) return;
+
+            NativeMethods.SwitchToThisWindow(hWnd, true);
         }
 
         private bool FindChildControl(Control control, IntPtr hWnd)
